@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Token Launch Radar</h1>
+  <p class="sub" id="sub">Pre-token protocols ranked by what a token would be worth, what their peers say about a launch, and whether farming one pays by the hour.</p>
+  <div id="selfcheck" class="selfcheck" aria-live="polite">Recomputing the model in your browser from the sealed snapshot…</div>
+  <div id="kpis" class="kpis"></div>
+  <div id="integrity" class="integrity"></div>
+</header>
+<main>
+  <section id="detail" class="detail" hidden></section>
+  <section id="boardwrap">
+    <div class="controls">
+      <input id="q" type="search" placeholder="Search name or slug" aria-label="Search">
+      <select id="fcat" aria-label="Category"><option value="">All categories</option></select>
+      <select id="fchain" aria-label="Chain"><option value="">All chains</option></select>
+      <select id="fverdict" aria-label="Verdict">
+        <option value="">All verdicts</option><option>FARM</option><option>THIN</option><option>SKIP</option>
+      </select>
+      <label class="chk"><input id="fwatch" type="checkbox"> Watchlist only</label>
+      <select id="sort" aria-label="Sort">
+        <option value="rank">Sort: board rank</option>
+        <option value="implied">Sort: implied value</option>
+        <option value="tvl">Sort: TVL</option>
+        <option value="prob">Sort: launch probability</option>
+        <option value="ev">Sort: expected value</option>
+        <option value="nethr">Sort: net $/hour</option>
+        <option value="age">Sort: age</option>
+      </select>
+      <span id="count" class="count"></span>
+    </div>
+    <div class="tablescroll">
+    <table id="board">
+      <thead><tr>
+        <th>#</th><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Age</th>
+        <th class="num">Implied value</th><th class="num">Launch p</th><th class="num">Expected value</th>
+        <th>Verdict</th><th class="num">Net $/h</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    </div>
+    <p class="note">Implied value is the model's own claim: a log-log comps curve fitted on this snapshot's token-bearing protocols, with its q80 conformal interval beside it. Launch p is the share of same-category, same-age peers whose record already carries a token. A verdict prices one small farmed wallet at the declared benchmark share; open any row for the whole calculation.</p>
+  </section>
+  <section id="model" class="model"></section>
+  <section id="live" class="live"></section>
+</main>
+<footer class="foot">Everything on this page derives from the one sealed snapshot named above. No network, no outside prices, no hand-picked names: the model is fitted, blind-tested and priced from the snapshot alone, and this page recomputes it in your browser to prove it.</footer>
+<script src="../data.js"></script>
+<script src="model.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
