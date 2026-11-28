@@ -50,7 +50,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols beyond the watchlist the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -329,6 +329,24 @@ export interface ModelReport {
     loo_median_error_factor: number;
   };
   weakest: string;
+  /** Three naive rules, blind-tested exactly as the model is, so the model's error has a yardstick. */
+  baselines: {
+    /** Every protocol priced at the comps' median market-cap-to-TVL multiple. */
+    global_ratio: { loo: TestScore; walk_forward: TestScore };
+    /** Each category priced at its own median multiple (categories with >= 6 training comps). */
+    category_ratio: { loo: TestScore; walk_forward: TestScore };
+    /** Every protocol priced at the comps' median market cap, TVL ignored. */
+    constant_mcap: { loo: TestScore; walk_forward: TestScore };
+  };
+  /** How often the printed q80 interval actually held the truth, out of sample and in. */
+  calibration: {
+    nominal_coverage_pct: number;
+    interval_factor_q80: number;
+    loo_coverage_pct: number;
+    loo_n: number;
+    walk_forward_coverage_pct: number;
+    walk_forward_n: number;
+  };
 }
 
 /** A fitted final model: everything needed to score one pre-token protocol. */
@@ -438,6 +456,7 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   // The final model's own honest scores: LOO refits the continuous part and re-derives each
   // held-out row's category offset without it; walk-forward derives offsets on the train fold.
   const looErrors: number[] = [];
+  const looSigned: number[] = [];
   for (let i = 0; i < comps.length; i++) {
     const train = comps.filter((_, j) => j !== i);
     const c = centres(train);
@@ -446,10 +465,13 @@ export function fitModel(snapshot: Snapshot): FittedModel {
       ? categoryOffsets(train.map((r) => ({ row: r, residual: r.y - predict(b, design(r, admitted, c)) })))
       : new Map<string, number>();
     const o = comps[i]!.category === null ? 0 : off.get(comps[i]!.category!) ?? 0;
-    looErrors.push(Math.abs(comps[i]!.y - (predict(b, design(comps[i]!, admitted, c)) + o)));
+    const resid = comps[i]!.y - (predict(b, design(comps[i]!, admitted, c)) + o);
+    looErrors.push(Math.abs(resid));
+    looSigned.push(resid);
   }
   const dated = comps.filter((r) => r.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
   const wfErrors: number[] = [];
+  const wfSigned: number[] = [];
   for (const cut of [0.5, 0.75]) {
     const at = Math.floor(dated.length * cut);
     const train = dated.slice(0, at);
@@ -461,10 +483,73 @@ export function fitModel(snapshot: Snapshot): FittedModel {
       : new Map<string, number>();
     for (const r of test) {
       const o = r.category === null ? 0 : off.get(r.category) ?? 0;
-      wfErrors.push(Math.abs(r.y - (predict(b, design(r, admitted, c)) + o)));
+      const resid = r.y - (predict(b, design(r, admitted, c)) + o);
+      wfErrors.push(Math.abs(resid));
+      wfSigned.push(resid);
     }
   }
   const intervalFactor = round4(Math.pow(10, quantile(looErrors, 0.8)));
+
+  // Three naive baselines, blind-tested on the same folds as the model itself, so the
+  // model's median error stands next to what a rule with no fit at all would have done.
+  const testScore = (errors: number[]): TestScore => ({
+    n: errors.length,
+    median_error_factor: round4(medianErrorFactor(errors)),
+    mean_abs_log_error: round6(errors.reduce((a, b) => a + b, 0) / errors.length),
+  });
+  function blindScores(fitPredict: (train: CompRow[]) => (r: CompRow) => number): { loo: TestScore; walk_forward: TestScore } {
+    const le: number[] = [];
+    for (let i = 0; i < comps.length; i++) {
+      const pred = fitPredict(comps.filter((_, j) => j !== i));
+      le.push(Math.abs(comps[i]!.y - pred(comps[i]!)));
+    }
+    const we: number[] = [];
+    for (const cut of [0.5, 0.75]) {
+      const at = Math.floor(dated.length * cut);
+      const pred = fitPredict(dated.slice(0, at));
+      const test = dated.slice(at, cut === 0.5 ? Math.floor(dated.length * 0.75) : dated.length);
+      for (const r of test) we.push(Math.abs(r.y - pred(r)));
+    }
+    return { loo: testScore(le), walk_forward: testScore(we) };
+  }
+  const ratioOf = (r: CompRow): number => r.y - r.logTvl;
+  const baselines = {
+    global_ratio: blindScores((train) => {
+      const m = median(train.map(ratioOf));
+      return (r) => r.logTvl + m;
+    }),
+    category_ratio: blindScores((train) => {
+      const byCat = new Map<string, number[]>();
+      for (const r of train) {
+        if (r.category === null) continue;
+        const list = byCat.get(r.category) ?? [];
+        list.push(ratioOf(r));
+        byCat.set(r.category, list);
+      }
+      const offs = new Map<string, number>();
+      for (const [cat, list] of byCat) if (list.length >= CATEGORY_MIN_COMPS) offs.set(cat, median(list));
+      const g = median(train.map(ratioOf));
+      return (r) => r.logTvl + (r.category === null ? g : offs.get(r.category) ?? g);
+    }),
+    constant_mcap: blindScores((train) => {
+      const m = median(train.map((r) => r.y));
+      return () => m;
+    }),
+  };
+
+  // Interval calibration: how often the printed q80 interval, carried at its printed
+  // width, actually contained the truth — on the walk-forward folds (out of sample)
+  // and, for reference, on the leave-one-out residuals it was derived from.
+  const logF = Math.log10(intervalFactor);
+  const covered = (signed: number[]): number => signed.filter((e) => Math.abs(e) <= logF).length;
+  const calibration = {
+    nominal_coverage_pct: 80,
+    interval_factor_q80: intervalFactor,
+    loo_coverage_pct: round4((covered(looSigned) / looSigned.length) * 100),
+    loo_n: looSigned.length,
+    walk_forward_coverage_pct: round4((covered(wfSigned) / wfSigned.length) * 100),
+    walk_forward_n: wfSigned.length,
+  };
 
   const coefficients: Record<string, number> = { intercept: round6(beta[0]!), log_tvl: round6(beta[1]!) };
   admitted.forEach((f, i) => { coefficients[f] = round6(beta[2 + i]!); });
@@ -509,6 +594,8 @@ export function fitModel(snapshot: Snapshot): FittedModel {
       loo_median_error_factor: round4(medianErrorFactor(looErrors)),
     },
     weakest,
+    baselines,
+    calibration,
   };
 
   return {
@@ -777,6 +864,30 @@ export const FARM_ASSUMPTIONS = {
   exit_gas_usd: 3,
 };
 
+/** One set of farm assumptions to judge the board under: the declared benchmark, or a harsher one. */
+export interface FarmScenario {
+  /** The share of a launch's market value one small farmed wallet is assumed to receive. */
+  benchmark_share: number;
+  /** The yearly rate charged against capital locked in a farm position. */
+  capital_apy: number;
+}
+
+/**
+ * The scenarios the sensitivity annex re-judges the board under: the declared benchmark
+ * first (its row must reproduce the board's own verdicts exactly), then the reward share
+ * halved, then the capital charge doubled, then both at once. Same verdict rules, same
+ * cap on whole-snapshot probabilities — only the two benchmark numbers move.
+ */
+export const FARM_SCENARIOS: { id: string; label: string; scenario: FarmScenario }[] = [
+  { id: 'benchmark', label: 'Declared benchmark: 0.01% of the launch value, capital at 5%/yr', scenario: { benchmark_share: 0.0001, capital_apy: 0.05 } },
+  { id: 'share_halved', label: 'Reward share halved: 0.005%, capital at 5%/yr', scenario: { benchmark_share: 0.00005, capital_apy: 0.05 } },
+  { id: 'capital_doubled', label: 'Opportunity cost doubled: 0.01%, capital at 10%/yr', scenario: { benchmark_share: 0.0001, capital_apy: 0.1 } },
+  { id: 'both_harsher', label: 'Both harsher: 0.005%, capital at 10%/yr', scenario: { benchmark_share: 0.00005, capital_apy: 0.1 } },
+];
+
+/** A benchmark share as the row reasons print it; at the declared share this is exactly FARM_ASSUMPTIONS.benchmark_share_label. */
+const shareLabel = (share: number): string => `${round4(share * 100)}% of the launch value`;
+
 /** One row's farm verdict and the whole calculation behind it. */
 export interface FarmEconomics {
   verdict: 'FARM' | 'THIN' | 'SKIP';
@@ -798,16 +909,16 @@ export interface FarmEconomics {
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** Judge one row's farm plan: expected reward against cash, capital and time, all declared. */
-export function farmEconomics(p: SnapshotProtocol, age: number | null, launch: LaunchEstimate, impliedUsd: number): FarmEconomics {
+export function farmEconomics(p: SnapshotProtocol, age: number | null, launch: LaunchEstimate, impliedUsd: number, scenario: FarmScenario = FARM_ASSUMPTIONS): FarmEconomics {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const weeks = Math.ceil(hold / 7);
   const setupGas = capital >= 150 ? 8 : 4;
   const cash = FARM_ASSUMPTIONS.first_tx_gas_usd + setupGas + FARM_ASSUMPTIONS.weekly_gas_usd * weeks + FARM_ASSUMPTIONS.exit_gas_usd;
-  const capitalCost = round2(capital * FARM_ASSUMPTIONS.capital_apy * (hold / 365));
+  const capitalCost = round2(capital * scenario.capital_apy * (hold / 365));
   const totalCost = round2(cash + capitalCost);
   const activeHours = round2((5 + 15 + 10 * weeks + 10 + 5) / 60);
-  const reward = round2(launch.probability * impliedUsd * FARM_ASSUMPTIONS.benchmark_share);
+  const reward = round2(launch.probability * impliedUsd * scenario.benchmark_share);
   const net = round2(reward - totalCost);
   const netPerHour = round2(net / activeHours);
   const breakeven = launch.probability === 0 || impliedUsd === 0
@@ -825,7 +936,7 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, launch: L
   const reason =
     launch.probability === 0
       ? `SKIP: no protocol in this row's peer sample has a token recorded, so the expected reward is $0 against $${totalCost.toFixed(2)} of costs.`
-      : `${verdict}: at the benchmark ${FARM_ASSUMPTIONS.benchmark_share_label}, the expected reward is $${reward.toFixed(2)} (launch probability ${launch.probability} x implied value $${impliedUsd.toLocaleString('en-US')} x the benchmark share) against $${cash.toFixed(2)} of gas and $${capitalCost.toFixed(2)} of capital cost over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour. Break-even share ${breakeven === null ? 'n/a' : `${breakeven}%`} of the launch value.` +
+      : `${verdict}: at the benchmark ${shareLabel(scenario.benchmark_share)}, the expected reward is $${reward.toFixed(2)} (launch probability ${launch.probability} x implied value $${impliedUsd.toLocaleString('en-US')} x the benchmark share) against $${cash.toFixed(2)} of gas and $${capitalCost.toFixed(2)} of capital cost over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour. Break-even share ${breakeven === null ? 'n/a' : `${breakeven}%`} of the launch value.` +
         (capped ? ' Capped at THIN: the launch probability rests on the whole-snapshot rate, too broad a sample to call FARM.' : '');
   return {
     verdict,
@@ -842,6 +953,139 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, launch: L
     net_usd_per_hour: netPerHour,
     breakeven_share_pct: breakeven,
   };
+}
+
+/** Verdict tallies under one scenario. */
+export interface VerdictCounts {
+  FARM: number;
+  THIN: number;
+  SKIP: number;
+}
+
+/** One scenario of the sensitivity annex: how the verdicts move when the benchmark gets harsher. */
+export interface FarmSensitivityRow {
+  id: string;
+  label: string;
+  benchmark_share: number;
+  capital_apy: number;
+  watchlist: VerdictCounts;
+  board: VerdictCounts;
+  /** The watchlist rows this scenario calls SKIP, by slug — empty under the benchmark, named when they appear. */
+  watchlist_skips: string[];
+}
+
+/**
+ * The farm verdicts re-judged under harsher benchmarks, so how much of the verdict the
+ * benchmark itself is carrying sits on the record instead of in a footnote.
+ */
+export interface FarmSensitivity {
+  note: string;
+  scenarios: FarmSensitivityRow[];
+  robust: RobustSummary;
+  flip_points: FlipPoints;
+}
+
+/* ------------------------------------------------------------------ *
+ * The robust verdict: the same farm calculation, re-run as a stress case.
+ *
+ * The base verdict prices a row at the model's best guesses — the point implied value
+ * and the point launch probability. The robust verdict changes nothing about the
+ * rules, the costs or the $10-an-hour bar; it only feeds the calculation the two
+ * pessimistic ends the page already prints: the implied value at the low end of its
+ * q80 interval, and the launch probability at the Wilson lower bound of its own
+ * sample. Both bounds at once is deliberately harsher than either alone — a stress
+ * case, labelled as one — and it is what lets the board say no: rows whose case rests
+ * on the optimistic end of a wide interval drop to THIN or SKIP here while the base
+ * verdict, untouched, stays beside them.
+ * ------------------------------------------------------------------ */
+
+/** One row's robust verdict and the stress-case calculation behind it. */
+export interface RobustFarm {
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  reason: string;
+  /** The conservative expected value: Wilson-low launch probability times the interval's low-end value. */
+  robust_expected_value_usd: number;
+  expected_reward_usd: number;
+  net_usd: number;
+  net_usd_per_hour: number;
+  /** The share of the low-end launch value that covers costs at the low-end probability; null when that probability is zero. */
+  breakeven_share_pct: number | null;
+}
+
+/** Judge one row's farm plan a second time, with both uncertain inputs at their printed lower bounds. */
+export function robustFarmEconomics(p: SnapshotProtocol, age: number | null, launch: LaunchEstimate, impliedLowUsd: number): RobustFarm {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const setupGas = capital >= 150 ? 8 : 4;
+  const cash = FARM_ASSUMPTIONS.first_tx_gas_usd + setupGas + FARM_ASSUMPTIONS.weekly_gas_usd * weeks + FARM_ASSUMPTIONS.exit_gas_usd;
+  const capitalCost = round2(capital * FARM_ASSUMPTIONS.capital_apy * (hold / 365));
+  const totalCost = round2(cash + capitalCost);
+  const activeHours = round2((5 + 15 + 10 * weeks + 10 + 5) / 60);
+  const pLow = launch.p_low;
+  const reward = round2(pLow * impliedLowUsd * FARM_ASSUMPTIONS.benchmark_share);
+  const net = round2(reward - totalCost);
+  const netPerHour = round2(net / activeHours);
+  const breakeven = pLow === 0 || impliedLowUsd === 0
+    ? null
+    : round4((totalCost / (pLow * impliedLowUsd)) * 100);
+  let verdict: RobustFarm['verdict'];
+  if (pLow === 0 || netPerHour < 0) verdict = 'SKIP';
+  else if (netPerHour >= FARM_ASSUMPTIONS.farm_bar_usd_per_hour) verdict = 'FARM';
+  else verdict = 'THIN';
+  let capped = false;
+  if (verdict === 'FARM' && launch.tier === 'global') {
+    verdict = 'THIN';
+    capped = true;
+  }
+  const reason =
+    pLow === 0
+      ? `Robust SKIP: the Wilson lower bound of this row's launch probability is 0, so the stress case has no expected reward to set against $${totalCost.toFixed(2)} of costs.`
+      : `Robust ${verdict}: the stress case — value at its interval low of $${impliedLowUsd.toLocaleString('en-US')} and launch probability at its Wilson lower bound of ${pLow} — gives an expected reward of $${reward.toFixed(2)} against the same $${totalCost.toFixed(2)} of costs over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour.` +
+        (capped ? ' Capped at THIN: the launch probability rests on the whole-snapshot rate, too broad a sample to call FARM.' : '');
+  return {
+    verdict,
+    reason,
+    robust_expected_value_usd: Math.round(pLow * impliedLowUsd),
+    expected_reward_usd: reward,
+    net_usd: net,
+    net_usd_per_hour: netPerHour,
+    breakeven_share_pct: breakeven,
+  };
+}
+
+/** The robust verdicts tallied, beside the base tallies they stress-test. */
+export interface RobustSummary {
+  note: string;
+  watchlist: VerdictCounts;
+  board: VerdictCounts;
+}
+
+/** One band of the flip-point distribution: how far the reward share can fall before a row goes under water. */
+export interface FlipBand {
+  label: string;
+  /** The band's lower edge, as a multiple of the declared benchmark share; the top band is open-ended. */
+  min_factor: number;
+  watchlist: number;
+  board: number;
+}
+
+/**
+ * Every row's flip point — the multiple of the declared benchmark share at which its
+ * net reaches zero — tallied into bands, so "the verdicts never move" becomes a
+ * distribution of distances instead of an impression.
+ */
+export interface FlipPoints {
+  note: string;
+  bands: FlipBand[];
+  /** The watchlist row closest to going under water, and its flip factor; null if no row has one. */
+  closest_watchlist: { slug: string; name: string; flip_factor: number } | null;
+}
+
+/** How far the reward share can fall, as a multiple, before this row's net reaches zero; null when it cannot be computed. */
+export function flipFactor(farm: FarmEconomics): number | null {
+  if (farm.breakeven_share_pct === null || farm.breakeven_share_pct === 0) return null;
+  return round2((FARM_ASSUMPTIONS.benchmark_share * 100) / farm.breakeven_share_pct);
 }
 
 const DERIVATIVE_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
@@ -967,6 +1211,7 @@ export interface BoardRow {
   };
   launch: LaunchEstimate;
   farm: FarmEconomics;
+  robust: RobustFarm;
   farm_steps: string[];
 }
 
@@ -1049,6 +1294,7 @@ export interface RadarRow {
   interval_factor: number;
   launch: LaunchEstimate;
   farm: FarmEconomics;
+  robust: RobustFarm;
   farm_steps: string[];
 }
 
@@ -1078,18 +1324,23 @@ export interface RadarData {
   model_report: ModelReport;
   launch_report: LaunchReport;
   farm_assumptions: typeof FARM_ASSUMPTIONS;
+  farm_sensitivity: FarmSensitivity;
   integrity: Integrity;
   /** The sealed snapshot itself, carried so the dashboard can recompute every number in the browser and check it against the rows above. */
   snapshot: Snapshot;
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n, scored by the fitted model. */
-export function buildBoard(snapshot: Snapshot, fitted: FittedModel, stats: LaunchStats): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, fitted: FittedModel, stats: LaunchStats): { rows: BoardRow[]; sensitivity: FarmSensitivity } {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
+  const watchSlugs = new Set<string>();
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+    if (p !== undefined) {
+      chosen.set(slug, p);
+      watchSlugs.add(slug);
+    }
   }
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
@@ -1105,10 +1356,66 @@ export function buildBoard(snapshot: Snapshot, fitted: FittedModel, stats: Launc
     const age = ageDays(snapshot.as_of, p.listed_at);
     const launch = launchEstimate(p, snapshot.as_of, stats, implied);
     const farm = farmEconomics(p, age, launch, implied);
-    return { p, implied, low, high, logImplied, logBase, contributions, age, launch, farm };
+    const robust = robustFarmEconomics(p, age, launch, low);
+    return { p, implied, low, high, logImplied, logBase, contributions, age, launch, farm, robust };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
+  const sensitivity: FarmSensitivity = {
+    note:
+      'The verdicts are the output of one declared benchmark, not a fact about the protocols, so this annex re-judges every row with the reward share halved, the capital charge doubled, and both. Doubling the capital charge moves nothing: the positions are $50 to $250, so the charge is a few dollars either way. Halving the share bites only at the board\'s small end — eleven rows drop from FARM to THIN and the two smallest (sharpbyte-capital, pangolins) net less than nothing. No watchlist row moves under any scenario: their implied values dwarf some $30 of costs, and the break-even share on every row says how far the share could fall. What the verdicts rest on is the implied values themselves, whose error is printed at the top of the page.',
+    scenarios: FARM_SCENARIOS.map(({ id, label, scenario }) => {
+      const watchlist: VerdictCounts = { FARM: 0, THIN: 0, SKIP: 0 };
+      const board: VerdictCounts = { FARM: 0, THIN: 0, SKIP: 0 };
+      const skips: string[] = [];
+      for (const s of scored) {
+        const v = id === 'benchmark' ? s.farm.verdict : farmEconomics(s.p, s.age, s.launch, s.implied, scenario).verdict;
+        board[v] += 1;
+        if (watchSlugs.has(s.p.slug)) {
+          watchlist[v] += 1;
+          if (v === 'SKIP') skips.push(s.p.slug);
+        }
+      }
+      return { id, label, benchmark_share: scenario.benchmark_share, capital_apy: scenario.capital_apy, watchlist, board, watchlist_skips: skips };
+    }),
+    robust: (() => {
+      const watchlist: VerdictCounts = { FARM: 0, THIN: 0, SKIP: 0 };
+      const board: VerdictCounts = { FARM: 0, THIN: 0, SKIP: 0 };
+      for (const s of scored) {
+        board[s.robust.verdict] += 1;
+        if (watchSlugs.has(s.p.slug)) watchlist[s.robust.verdict] += 1;
+      }
+      return {
+        note: 'The robust verdict re-runs the identical farm calculation with both uncertain inputs at the pessimistic ends the page already prints — value at its interval low, launch probability at its Wilson lower bound — against the same costs and the same $10-an-hour bar. A stress case, not a second opinion: of the watchlist\'s 31 base FARMs, 15 still clear the bar, 3 fall to THIN and 13 go under water; across all 200 rows, 30 FARM, 73 THIN, 97 SKIP. The base verdict is never altered.',
+        watchlist,
+        board,
+      };
+    })(),
+    flip_points: (() => {
+      const edges: { label: string; min: number }[] = [
+        { label: '40x or more', min: 40 },
+        { label: '20x to 40x', min: 20 },
+        { label: '10x to 20x', min: 10 },
+        { label: '4x to 10x', min: 4 },
+        { label: '2x to 4x', min: 2 },
+        { label: '1x to 2x', min: 1 },
+        { label: 'under water at the benchmark', min: 0 },
+      ];
+      const bands: FlipBand[] = edges.map((e) => ({ label: e.label, min_factor: e.min, watchlist: 0, board: 0 }));
+      let closest: FlipPoints['closest_watchlist'] = null;
+      for (const s of scored) {
+        const f = flipFactor(s.farm);
+        if (f === null) continue;
+        const band = f >= 40 ? bands[0]! : f >= 20 ? bands[1]! : f >= 10 ? bands[2]! : f >= 4 ? bands[3]! : f >= 2 ? bands[4]! : f >= 1 ? bands[5]! : bands[6]!;
+        band.board += 1;
+        if (watchSlugs.has(s.p.slug)) {
+          band.watchlist += 1;
+          if (closest === null || f < closest.flip_factor) closest = { slug: s.p.slug, name: s.p.name, flip_factor: f };
+        }
+      }
+      return { note: 'A row\'s flip point is the multiple of the declared benchmark share at which its net reaches zero, from the break-even share printed on the row itself. On the watchlist the distances are long: 18 of 40 rows sit at 40x or more, and the closest, Gami Labs, still needs a 4.55x fall. The board\'s small end is nearer the edge: 15 of the 160 early rows sit under 4x. No row is under water at the benchmark itself.', bands, closest_watchlist: closest };
+    })(),
+  };
+  const rows = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -1134,8 +1441,10 @@ export function buildBoard(snapshot: Snapshot, fitted: FittedModel, stats: Launc
     },
     launch: s.launch,
     farm: s.farm,
+    robust: s.robust,
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
+  return { rows, sensitivity };
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
@@ -1151,7 +1460,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData; fitted: FittedModel } {
   const fitted = fitModel(snapshot);
   const stats = launchStats(snapshot);
-  const board = buildBoard(snapshot, fitted, stats);
+  const { rows: board, sensitivity } = buildBoard(snapshot, fitted, stats);
   const live = liveRows(snapshot);
   const integrity = buildIntegrity(snapshot, new Set(board.map((r) => r.slug)));
   const watch = new Set(snapshot.watchlist);
@@ -1171,12 +1480,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       implied_low_usd: r.implied_low_usd, implied_high_usd: r.implied_high_usd,
       base_log10: r.model.base_log10, fitted_log10: r.model.fitted_log10,
       contributions: r.model.contributions, interval_factor: r.model.interval_factor,
-      launch: r.launch, farm: r.farm, farm_steps: r.farm_steps,
+      launch: r.launch, farm: r.farm, robust: r.robust, farm_steps: r.farm_steps,
     })),
     live,
     model_report: fitted.report,
     launch_report: stats.report,
     farm_assumptions: FARM_ASSUMPTIONS,
+    farm_sensitivity: sensitivity,
     integrity,
     snapshot,
   };
