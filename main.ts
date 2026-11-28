@@ -1,4 +1,4 @@
-// Token radar entry (Node 22, standard library only), model radar-2.
+// Token radar entry (Node 22, standard library only), model radar-4.
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), fits the
 // valuation model in lib/model.ts on the snapshot's own token-bearing protocols (candidate
@@ -87,10 +87,15 @@ const lr = radar.launch_report;
 const watchRows = board.filter((r) => snapshot.watchlist.includes(r.slug));
 const verdicts = { FARM: 0, THIN: 0, SKIP: 0 };
 for (const r of watchRows) verdicts[r.farm.verdict] += 1;
+const robustVerdicts = { FARM: 0, THIN: 0, SKIP: 0 };
+for (const r of watchRows) robustVerdicts[r.robust.verdict] += 1;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
     `token radar: model ${report.version} on ${report.comps} comps: log10(mcap) = ${report.base.intercept} + ${report.base.slope} * log10(TVL), R^2 ${report.base.r_squared}; admitted factors: ${report.final.factors.join(', ') || 'none'}; final LOO median error x${report.final.loo_median_error_factor}, interval x${report.final.interval_factor_q80}\n` +
     `token radar: launch layer: ${lr.launched_total} of ${lr.population} protocols record a token (global rate ${lr.global.rate}); watchlist verdicts: ${verdicts.FARM} FARM, ${verdicts.THIN} THIN, ${verdicts.SKIP} SKIP\n` +
+    `token radar: farm sensitivity (watchlist FARM/THIN/SKIP): ${radar.farm_sensitivity.scenarios.map((s) => `${s.id} ${s.watchlist.FARM}/${s.watchlist.THIN}/${s.watchlist.SKIP}`).join('; ')}\n` +
+    `token radar: robust verdicts (stress case, watchlist FARM/THIN/SKIP): ${robustVerdicts.FARM}/${robustVerdicts.THIN}/${robustVerdicts.SKIP}; board: ${radar.farm_sensitivity.robust.board.FARM}/${radar.farm_sensitivity.robust.board.THIN}/${radar.farm_sensitivity.robust.board.SKIP}\n` +
+    `token radar: baselines (LOO median error): global ratio x${report.baselines.global_ratio.loo.median_error_factor}, category ratio x${report.baselines.category_ratio.loo.median_error_factor}, constant cap x${report.baselines.constant_mcap.loo.median_error_factor}; interval calibration: walk-forward coverage ${report.calibration.walk_forward_coverage_pct}% of ${report.calibration.walk_forward_n} (nominal ${report.calibration.nominal_coverage_pct}%)\n` +
     `token radar: integrity: ${radar.integrity.check}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} and ${join(out, 'dossier.json')}\n`,
 );
