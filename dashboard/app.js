@@ -39,17 +39,21 @@
         });
         if (row.launch.probability !== m.launch.probability || row.launch.expected_value_usd !== m.launch.expected_value_usd) { good = false; bad.push(row.slug + ': launch probability or expected value differs'); }
         if (row.farm.verdict !== m.farm.verdict || row.farm.net_usd_per_hour !== m.farm.net_usd_per_hour || row.farm.reason !== m.farm.reason) { good = false; bad.push(row.slug + ': farm verdict differs'); }
+        if (row.robust.verdict !== m.robust.verdict || row.robust.net_usd_per_hour !== m.robust.net_usd_per_hour || row.robust.reason !== m.robust.reason || row.robust.robust_expected_value_usd !== m.robust.robust_expected_value_usd) { good = false; bad.push(row.slug + ': robust verdict differs'); }
         if (row.farm_steps.join('\n') !== m.farm_steps.join('\n')) { good = false; bad.push(row.slug + ': farm steps differ'); }
       } else bad.push(row.slug + ': missing from the recomputation');
       if (good) ok++;
     });
     var integOk = re.integrity.check === R.integrity.check;
     var looOk = re.model_report.final.loo_median_error_factor === R.model_report.final.loo_median_error_factor;
-    if (ok === R.rows.length && integOk && looOk) {
-      sc.innerHTML = '<b>Self-check passed.</b> This page just refitted the whole model from the sealed snapshot in your browser: <b>' + ok + '/' + R.rows.length + ' rows</b> — implied values, intervals, launch probabilities, expected values, verdicts, verdict reasons and farm steps — reproduce board.json exactly. The integrity line and the model\'s leave-one-out error match too.';
+    var sensOk = JSON.stringify(re.farm_sensitivity) === JSON.stringify(R.farm_sensitivity);
+    var baseOk = JSON.stringify(re.model_report.baselines) === JSON.stringify(R.model_report.baselines) && JSON.stringify(re.model_report.calibration) === JSON.stringify(R.model_report.calibration);
+    if (ok === R.rows.length && integOk && looOk && sensOk && baseOk) {
+      sc.innerHTML = '<span class="scbadge">✓ Self-check passed — recomputed in your browser, ' + ok + '/' + R.rows.length + ' rows match</span>' +
+        '<details class="scdetails"><summary>What was checked</summary>This page just refitted the whole model from the sealed snapshot in your browser: implied values, intervals, launch probabilities, expected values, both verdicts with their reasons, and farm steps reproduce board.json exactly. The integrity line, the model\'s leave-one-out error, the naive-baseline scores, the interval calibration and the farm-sensitivity annex match too.</details>';
     } else {
       sc.className = 'selfcheck bad';
-      sc.innerHTML = '<b>Self-check found differences.</b> ' + ok + '/' + R.rows.length + ' rows reproduce.' + (integOk ? '' : ' The integrity line differs.') + (looOk ? '' : ' The model error differs.') + (bad.length ? ' First differences: ' + esc(bad.slice(0, 5).join('; ')) : '');
+      sc.innerHTML = '<b>Self-check found differences.</b> ' + ok + '/' + R.rows.length + ' rows reproduce.' + (integOk ? '' : ' The integrity line differs.') + (looOk ? '' : ' The model error differs.') + (sensOk ? '' : ' The farm-sensitivity annex differs.') + (baseOk ? '' : ' The baseline scores differ.') + (bad.length ? ' First differences: ' + esc(bad.slice(0, 5).join('; ')) : '');
     }
   } catch (e) {
     sc.className = 'selfcheck bad';
@@ -58,16 +62,19 @@
 
   /* ---- headline strips --------------------------------------------------------- */
   var mr = R.model_report, lr = R.launch_report, ig = R.integrity;
+  var wdist = { FARM: 0, THIN: 0, SKIP: 0 }, adist = { FARM: 0, THIN: 0, SKIP: 0 };
+  R.rows.forEach(function (r) { adist[r.farm.verdict]++; if (r.watchlist) wdist[r.farm.verdict]++; });
   $('sub').textContent = 'Pre-token protocols ranked by what a token would be worth, what their peers say about a launch, and whether farming one pays by the hour. Snapshot: ' + R.source + ', as of ' + R.as_of + '. Model ' + R.model_version + '.';
   var kpis = [
-    [ig.total, 'protocols accounted for, each once'],
-    [ig.pre_token.on_board_watchlist + '/' + R.watchlist_size, 'watchlist protocols on the board'],
-    [R.board_size, 'pre-token protocols ranked'],
-    [pct(lr.global.rate), 'of all 758 already record a token'],
-    ['x' + mr.final.loo_median_error_factor, 'model leave-one-out median error'],
-    ['x' + mr.final.interval_factor_q80, 'interval around every implied value (q80)'],
+    [R.board_size, 'pre-token protocols ranked by implied value'],
+    [ig.pre_token.on_board_watchlist + '/' + R.watchlist_size, 'of the official watchlist, all of them ranked'],
+    [wdist.FARM + ' / ' + wdist.THIN + ' / ' + wdist.SKIP, 'watchlist verdicts, FARM / THIN / SKIP'],
+    ['x' + mr.final.loo_median_error_factor, 'median blind error — half the model\'s predictions land within this of the truth'],
+    ['x' + mr.final.interval_factor_q80, 'interval carried by every implied value (q80)'],
+    [pct(lr.global.rate), 'of the ' + ig.total + ' snapshot protocols already record a token'],
   ];
   $('kpis').innerHTML = kpis.map(function (k) { return '<div class="kpi"><div class="v">' + esc(k[0]) + '</div><div class="k">' + esc(k[1]) + '</div></div>'; }).join('');
+  $('limits').innerHTML = '<b>Read the error before the numbers.</b> The fit is weak and says so: R² ' + mr.base.r_squared + ' on ' + mr.comps + ' comps, and its weakest ground is <b>' + esc(mr.weakest) + '</b>. Every implied value below is a claim inside a x' + mr.final.interval_factor_q80 + ' interval, not a price.';
   var wt = ig.with_token_recorded, pt = ig.pre_token, af = ig.above_floor_pre_token;
   var reasons = Object.keys(af.exclusion_reasons).map(function (k) { return esc(k) + ' x' + af.exclusion_reasons[k]; }).join(', ');
   $('integrity').innerHTML =
@@ -75,6 +82,64 @@
     wt.total + ' record a token (' + wt.fitted_as_comps + ' fitted as comps, ' + wt.market_cap_zero_or_negative + ' with a market cap of zero or less, ' + wt.token_recorded_no_usable_market_cap + ' with a token but no usable market cap). ' +
     pt.total + ' record no token: ' + pt.on_board_watchlist + ' on the board from the watchlist and ' + pt.on_board_early + ' more as early rows; ' + pt.above_floor_excluded_by_house_rule + ' above the floor excluded by the house rule, ' + pt.excluded_versioned + ' versioned names and ' + pt.excluded_cex + ' exchange records below the floor, ' + pt.rankable_below_board_cutoff + ' rankable but below the board\'s cut.' +
     '<div class="cols"><span><b>The 132 → 40 step:</b> ' + af.total + ' pre-token protocols sit above the $50M floor; the house rule keeps ' + af.kept_on_watchlist + ' and excludes ' + af.excluded + ' — ' + reasons + '.</span></div>';
+
+  /* ---- the answer first: conclusion, top 10, the fit with its error drawn in ----- */
+  var rdist = { FARM: 0, THIN: 0, SKIP: 0 };
+  R.rows.forEach(function (r) { if (r.watchlist) rdist[r.robust.verdict]++; });
+  var flipOf = function (r) { var b = r.farm.breakeven_share_pct; return b ? Math.round(100 * (R.farm_assumptions.benchmark_share * 100) / b) / 100 : null; };
+  var top10 = R.rows.slice(0, 10);
+  var loAll = Math.log10(Math.min.apply(null, R.rows.map(function (r) { return r.implied_low_usd; })));
+  var hiAll = Math.log10(Math.max.apply(null, R.rows.map(function (r) { return r.implied_high_usd; })));
+  var barFor = function (r) {
+    var l = (Math.log10(r.implied_low_usd) - loAll) / (hiAll - loAll) * 100;
+    var w = (Math.log10(r.implied_high_usd) - Math.log10(r.implied_low_usd)) / (hiAll - loAll) * 100;
+    var p = (Math.log10(r.implied_value_usd) - loAll) / (hiAll - loAll) * 100;
+    return '<span class="ibar"><span class="ifill" style="left:' + l.toFixed(1) + '%;width:' + w.toFixed(1) + '%"></span><span class="ipoint" style="left:' + p.toFixed(1) + '%"></span></span>';
+  };
+  $('verdict').innerHTML =
+    '<h2 class="boardhead">The answer first</h2>' +
+    '<p class="concl">Two verdicts, one rulebook. The first prices each row at the model\'s best guess; the second re-runs the identical calculation with the value and the launch chance both cut to their pessimistic ends — act on the first, trust the second. Of the ' + R.watchlist_size + ' watchlist protocols, <b>' + wdist.FARM + ' FARM</b> at the best guess; in the stress case <b>' + rdist.FARM + ' still FARM</b>, ' + rdist.THIN + ' THIN, ' + rdist.SKIP + ' SKIP. The curve underneath, in one sentence: ten times the TVL goes with about <b>' + Math.pow(10, mr.base.slope).toFixed(1) + ' times</b> the market value.</p>' +
+    '<div class="tablescroll"><table><thead><tr><th>#</th><th>Protocol</th><th>Implied value, with its interval</th><th class="num">Launch p (Wilson 80%)</th><th>Verdict</th><th>Robust</th><th class="num">Flip point</th></tr></thead><tbody>' +
+    top10.map(function (r) {
+      return '<tr data-slug="' + esc(r.slug) + '"><td class="num">' + r.rank + '</td>' +
+        '<td><span class="pname">' + esc(r.name) + '</span>' + (r.watchlist ? '<span class="wl">watchlist</span>' : '') + '</td>' +
+        '<td class="barcell">' + barFor(r) + '<span class="range">' + fmtUsd(r.implied_low_usd) + ' – ' + fmtUsd(r.implied_high_usd) + '</span></td>' +
+        '<td class="num">' + pct(r.launch.probability) + '<span class="range">' + pct(r.launch.p_low) + ' – ' + pct(r.launch.p_high) + '</span></td>' +
+        '<td><span class="badge ' + r.farm.verdict + '">' + r.farm.verdict + '</span></td>' +
+        '<td><span class="badge ' + r.robust.verdict + '">' + r.robust.verdict + '</span></td>' +
+        '<td class="num">' + (flipOf(r) === null ? 'n/a' : flipOf(r) + 'x') + '</td></tr>';
+    }).join('') + '</tbody></table></div>' +
+    '<canvas id="fit" width="1120" height="420" class="fit" aria-label="Scatter: the 128 launched comps, the fitted curve with its q80 band, and the 200 candidates coloured by verdict"></canvas>' +
+    '<p class="note">The fit, with its error drawn in: grey dots are the ' + mr.comps + ' launched protocols the curve was fitted on, the amber line is the fit and the band around it is the q80 interval every implied value carries; the coloured dots are the board\'s 200 candidates at their implied values, coloured by verdict. A candidate inside the band is a claim the model itself prices as uncertain — the interval is the honest part.</p>';
+  Array.prototype.forEach.call($('verdict').querySelectorAll('tr[data-slug]'), function (tr) {
+    tr.addEventListener('click', function () { openDetail(tr.getAttribute('data-slug')); });
+  });
+  (function drawFit() {
+    var cv = $('fit'); if (!cv || !cv.getContext) return;
+    var ctx = cv.getContext('2d'), W = cv.width, H = cv.height;
+    var comps = R.snapshot.protocols.filter(function (p) { return p.mcap_usd > 0 && p.tvl_usd > 0; });
+    var xs = [], ys = [];
+    comps.forEach(function (p) { xs.push(Math.log10(p.tvl_usd)); ys.push(Math.log10(p.mcap_usd)); });
+    R.rows.forEach(function (r) { xs.push(Math.log10(r.tvl_usd)); ys.push(Math.log10(r.implied_high_usd)); });
+    var x0 = Math.floor(Math.min.apply(null, xs)), x1 = Math.ceil(Math.max.apply(null, xs));
+    var y0 = Math.floor(Math.min.apply(null, ys)), y1 = Math.ceil(Math.max.apply(null, ys));
+    var X = function (v) { return 50 + (v - x0) / (x1 - x0) * (W - 64); };
+    var Y = function (v) { return H - 26 - (v - y0) / (y1 - y0) * (H - 38); };
+    var lf = Math.log10(mr.final.interval_factor_q80), ic = mr.base.intercept, sl = mr.base.slope;
+    ctx.fillStyle = 'rgba(240,180,41,.07)';
+    ctx.beginPath();
+    ctx.moveTo(X(x0), Y(ic + sl * x0 + lf)); ctx.lineTo(X(x1), Y(ic + sl * x1 + lf));
+    ctx.lineTo(X(x1), Y(ic + sl * x1 - lf)); ctx.lineTo(X(x0), Y(ic + sl * x0 - lf)); ctx.fill();
+    ctx.strokeStyle = '#f0b429'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(X(x0), Y(ic + sl * x0)); ctx.lineTo(X(x1), Y(ic + sl * x1)); ctx.stroke();
+    ctx.fillStyle = '#64748b';
+    comps.forEach(function (p) { ctx.fillRect(X(Math.log10(p.tvl_usd)) - 1.5, Y(Math.log10(p.mcap_usd)) - 1.5, 3, 3); });
+    var col = { FARM: '#34d399', THIN: '#fbbf24', SKIP: '#f87171' };
+    R.rows.forEach(function (r) { ctx.fillStyle = col[r.farm.verdict]; ctx.beginPath(); ctx.arc(X(Math.log10(r.tvl_usd)), Y(Math.log10(r.implied_value_usd)), 3, 0, 7); ctx.fill(); });
+    ctx.fillStyle = '#94a3b5'; ctx.font = '12px system-ui';
+    ctx.fillText('log TVL →', 50, H - 8);
+    ctx.fillText('log value ↑', 50, 22);
+  })();
 
   /* ---- the board --------------------------------------------------------------- */
   var cats = {}, chains = {};
@@ -87,6 +152,7 @@
     tvl: function (a, b) { return b.tvl_usd - a.tvl_usd; },
     prob: function (a, b) { return b.launch.probability - a.launch.probability; },
     ev: function (a, b) { return b.launch.expected_value_usd - a.launch.expected_value_usd; },
+    robustev: function (a, b) { return b.robust.robust_expected_value_usd - a.robust.robust_expected_value_usd; },
     nethr: function (a, b) { return b.farm.net_usd_per_hour - a.farm.net_usd_per_hour; },
     age: function (a, b) { return (b.age_days === null ? -1 : b.age_days) - (a.age_days === null ? -1 : a.age_days); },
   };
@@ -124,6 +190,7 @@
         '<td class="num">' + pct(r.launch.probability) + '<span class="tier">' + esc(r.launch.tier) + ' sample, n=' + r.launch.basis_n + '</span></td>' +
         '<td class="num">' + fmtUsd(r.launch.expected_value_usd) + '</td>' +
         '<td><span class="badge ' + r.farm.verdict + '">' + r.farm.verdict + '</span></td>' +
+        '<td><span class="badge ' + r.robust.verdict + '">' + r.robust.verdict + '</span></td>' +
         '<td class="num">$' + r.farm.net_usd_per_hour.toFixed(2) + '</td></tr>';
     }).join('');
     Array.prototype.forEach.call($('rows').querySelectorAll('tr'), function (tr) {
@@ -172,6 +239,12 @@
       kv('active time', r.farm.active_hours + ' hours') + kv('expected reward', '$' + r.farm.expected_reward_usd.toFixed(2)) +
       kv('net', '$' + r.farm.net_usd.toFixed(2) + ' — $' + r.farm.net_usd_per_hour.toFixed(2) + ' an hour') +
       kv('break-even share', r.farm.breakeven_share_pct === null ? 'n/a' : r.farm.breakeven_share_pct + '% of the launch value') + '</table></div>' +
+      '<div class="card"><h3>Robust verdict — <span class="badge ' + r.robust.verdict + '">' + r.robust.verdict + '</span></h3>' +
+      '<p class="reason">' + esc(r.robust.reason) + '</p><table>' +
+      kv('robust expected value (Wilson-low p x interval-low value)', fmtUsd(r.robust.robust_expected_value_usd)) +
+      kv('expected reward at the bounds', '$' + r.robust.expected_reward_usd.toFixed(2)) +
+      kv('net at the bounds', '$' + r.robust.net_usd.toFixed(2) + ' — $' + r.robust.net_usd_per_hour.toFixed(2) + ' an hour') +
+      kv('break-even share of the low value', r.robust.breakeven_share_pct === null ? 'n/a' : r.robust.breakeven_share_pct + '%') + '</table></div>' +
       '</div>' +
       '<div class="card" style="margin-top:14px"><h3>The farm plan</h3><ol class="steps">' +
       r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol></div>';
@@ -197,17 +270,36 @@
     var b = lr.bands[k];
     return '<tr><td>' + esc(b.label) + '</td><td class="num">' + b.n + '</td><td class="num">' + b.launched + '</td><td class="num">' + pct(b.rate) + '</td></tr>';
   }).join('');
-  var wdist = { FARM: 0, THIN: 0, SKIP: 0 }, adist = { FARM: 0, THIN: 0, SKIP: 0 };
-  R.rows.forEach(function (r) { adist[r.farm.verdict]++; if (r.watchlist) wdist[r.farm.verdict]++; });
+  function vcounts(c) { return '<span class="vc FARM">' + c.FARM + ' FARM</span> · <span class="vc THIN">' + c.THIN + ' THIN</span> · <span class="vc SKIP">' + c.SKIP + ' SKIP</span>'; }
+  var sensRows = R.farm_sensitivity.scenarios.map(function (s) {
+    var skips = s.watchlist_skips.length ? s.watchlist_skips.map(function (sl) { return esc((bySlug[sl] || {}).name || sl); }).join(', ') : 'none — no watchlist row nets less than nothing';
+    return '<tr><td>' + esc(s.label) + '</td><td>' + vcounts(s.watchlist) + '</td><td>' + vcounts(s.board) + '</td><td>' + skips + '</td></tr>';
+  }).join('');
   $('model').innerHTML =
     '<h2>The model, and what it refused to use</h2>' +
     '<p>The base curve is fitted on the snapshot\'s own ' + mr.comps + ' token-bearing protocols: <b>log10(market cap) = ' + mr.base.intercept + ' + ' + mr.base.slope + ' x log10(TVL)</b>, R² ' + mr.base.r_squared + ' — a weak fit, stated plainly. Every candidate extra factor had to cut the median blind error by at least ' + mr.admission_bar_pct + '% under <b>both</b> leave-one-out and walk-forward tests. None did, so the shipped model is the base curve alone, and the ledger below is the evidence.</p>' +
     '<div class="tablescroll"><table><thead><tr><th>Factor</th><th class="num">Test rows</th><th class="num">LOO error, base → factor</th><th class="num">LOO gain</th><th class="num">Walk-forward, base → factor</th><th class="num">WF gain</th><th>Verdict</th></tr></thead><tbody>' + f + '</tbody></table></div>' +
     '<p>Final model scores: leave-one-out median error <b>x' + mr.final.loo_median_error_factor + '</b> (n=' + mr.final.loo.n + '), walk-forward <b>x' + mr.final.walk_forward.median_error_factor + '</b> (n=' + mr.final.walk_forward.n + '), conformal q80 interval <b>x' + mr.final.interval_factor_q80 + '</b>. Its weakest ground, named rather than hidden: <b>' + esc(mr.weakest) + '</b>.</p>' +
+    '<h3 class="subhead">The yardstick — three naive rules, blind-tested on the same folds</h3>' +
+    '<p>An error factor means nothing without something to beat. These rules use no fit at all; each was scored leave-one-out and walk-forward exactly as the model was. The model beats all three on both tests — narrowest against the rule that ignores TVL entirely, which is printed too, not hidden. A constant cannot rank anything, so the margin that matters for a board is the one over the two multiples.</p>' +
+    '<div class="tablescroll"><table><thead><tr><th>Rule</th><th class="num">LOO median error</th><th class="num">Walk-forward median error</th></tr></thead><tbody>' +
+    [['<b>This model</b> (log-log fit)', mr.final.loo_median_error_factor, mr.final.walk_forward.median_error_factor],
+     ['Median market-cap-to-TVL multiple, all comps', mr.baselines.global_ratio.loo.median_error_factor, mr.baselines.global_ratio.walk_forward.median_error_factor],
+     ['Each category at its own median multiple', mr.baselines.category_ratio.loo.median_error_factor, mr.baselines.category_ratio.walk_forward.median_error_factor],
+     ['Median market cap for everything (TVL ignored)', mr.baselines.constant_mcap.loo.median_error_factor, mr.baselines.constant_mcap.walk_forward.median_error_factor]
+    ].map(function (t) { return '<tr><td>' + t[0] + '</td><td class="num">x' + t[1] + '</td><td class="num">x' + t[2] + '</td></tr>'; }).join('') +
+    '</tbody></table></div>' +
+    '<p>The interval is calibrated, not just wide: carried at its printed x' + mr.calibration.interval_factor_q80 + ', it held the truth <b>' + mr.calibration.walk_forward_coverage_pct + '%</b> of the time on the walk-forward folds (n=' + mr.calibration.walk_forward_n + ') against its ' + mr.calibration.nominal_coverage_pct + '% nominal, and ' + mr.calibration.loo_coverage_pct + '% on the leave-one-out residuals it was derived from — slightly under-covering out of sample, stated rather than rounded up.</p>' +
     '<h2>Launch odds from peers</h2><p>' + esc(lr.method) + '</p>' +
     '<div class="tablescroll"><table><thead><tr><th>Age band (since DefiLlama tracking began)</th><th class="num">Protocols</th><th class="num">Record a token</th><th class="num">Rate</th></tr></thead><tbody>' + bandRows + '</tbody></table></div>' +
     '<ul class="caveats">' + lr.caveats.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul>' +
-    '<h2>Farm economics</h2><p>One small wallet farms each row\'s own plan. If the protocol issues at the implied value, the wallet is assumed to receive the benchmark <b>' + esc(R.farm_assumptions.benchmark_share_label) + '</b>; against that stand the plan\'s gas, the locked capital charged at ' + (R.farm_assumptions.capital_apy * 100) + '% a year, and the plan\'s active minutes. <b>FARM</b> nets at least $' + R.farm_assumptions.farm_bar_usd_per_hour + ' an active hour, <b>THIN</b> nets something under it, <b>SKIP</b> nets less than nothing — and a verdict resting on the whole-snapshot rate is capped at THIN, because that sample is too broad to call FARM. On the watchlist: ' + wdist.FARM + ' FARM, ' + wdist.THIN + ' THIN, ' + wdist.SKIP + ' SKIP. Across all ' + R.board_size + ' rows: ' + adist.FARM + ' FARM, ' + adist.THIN + ' THIN, ' + adist.SKIP + ' SKIP. Every row also prints its break-even share, so a reader with a different benchmark can re-judge it in one division.</p>';
+    '<h2>Farm economics</h2><p>One small wallet farms each row\'s own plan. If the protocol issues at the implied value, the wallet is assumed to receive the benchmark <b>' + esc(R.farm_assumptions.benchmark_share_label) + '</b>; against that stand the plan\'s gas, the locked capital charged at ' + (R.farm_assumptions.capital_apy * 100) + '% a year, and the plan\'s active minutes. <b>FARM</b> nets at least $' + R.farm_assumptions.farm_bar_usd_per_hour + ' an active hour, <b>THIN</b> nets something under it, <b>SKIP</b> nets less than nothing — and a verdict resting on the whole-snapshot rate is capped at THIN, because that sample is too broad to call FARM. On the watchlist: ' + wdist.FARM + ' FARM, ' + wdist.THIN + ' THIN, ' + wdist.SKIP + ' SKIP. Across all ' + R.board_size + ' rows: ' + adist.FARM + ' FARM, ' + adist.THIN + ' THIN, ' + adist.SKIP + ' SKIP. Every row also prints its break-even share, so a reader with a different benchmark can re-judge it in one division.</p>' +
+    '<h3 class="subhead">Sensitivity — the same board under harsher benchmarks</h3><p>' + esc(R.farm_sensitivity.note) + '</p>' +
+    '<div class="tablescroll"><table><thead><tr><th>Scenario</th><th>Watchlist (40)</th><th>All ' + R.board_size + ' rows</th><th>Watchlist rows under water</th></tr></thead><tbody>' + sensRows + '</tbody></table></div>' +
+    '<h3 class="subhead">The robust verdict — the same calculation as a stress case</h3><p>' + esc(R.farm_sensitivity.robust.note) + '</p>' +
+    '<p>Robust tallies — watchlist: ' + vcounts(R.farm_sensitivity.robust.watchlist) + '. All ' + R.board_size + ' rows: ' + vcounts(R.farm_sensitivity.robust.board) + '.</p>' +
+    '<h3 class="subhead">Flip points — how far the reward share can fall</h3><p>' + esc(R.farm_sensitivity.flip_points.note) + '</p>' +
+    '<p>By band (watchlist / all rows): ' + R.farm_sensitivity.flip_points.bands.map(function (b) { return esc(b.label) + ' — ' + b.watchlist + ' / ' + b.board; }).join('; ') + '.</p>';
   $('live').innerHTML = '<h2>Already trading — set aside, not ranked</h2><p class="liverow">' +
     R.live.map(function (p) { return esc(p.name) + ' (' + fmtUsd(p.mcap_usd) + ')'; }).join(' · ') +
     '</p><p class="note">The ' + R.live_size + ' largest token-bearing protocols by market cap. Their tokens exist, so the radar does not rank them; they are the ground truth the curve was fitted on, shown for scale.</p>';

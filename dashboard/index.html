@@ -4,19 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Token Launch Radar — pre-token protocols ranked by implied value</title>
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <header class="top">
   <h1>Token Launch Radar</h1>
-  <p class="sub" id="sub">Pre-token protocols ranked by what a token would be worth, what their peers say about a launch, and whether farming one pays by the hour.</p>
+  <p class="sub" id="sub">Pre-token protocols, ranked.</p>
   <div id="selfcheck" class="selfcheck" aria-live="polite">Recomputing the model in your browser from the sealed snapshot…</div>
-  <div id="kpis" class="kpis"></div>
-  <div id="integrity" class="integrity"></div>
 </header>
 <main>
+  <section id="verdict" class="verdict"></section>
   <section id="detail" class="detail" hidden></section>
   <section id="boardwrap">
+    <h2 class="boardhead">The board — ranked by implied value</h2>
     <div class="controls">
       <input id="q" type="search" placeholder="Search name or slug" aria-label="Search">
       <select id="fcat" aria-label="Category"><option value="">All categories</option></select>
@@ -31,6 +31,7 @@
         <option value="tvl">Sort: TVL</option>
         <option value="prob">Sort: launch probability</option>
         <option value="ev">Sort: expected value</option>
+        <option value="robustev">Sort: robust expected value</option>
         <option value="nethr">Sort: net $/hour</option>
         <option value="age">Sort: age</option>
       </select>
@@ -41,13 +42,16 @@
       <thead><tr>
         <th>#</th><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Age</th>
         <th class="num">Implied value</th><th class="num">Launch p</th><th class="num">Expected value</th>
-        <th>Verdict</th><th class="num">Net $/h</th>
+        <th>Verdict</th><th>Robust</th><th class="num">Net $/h</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
     </div>
-    <p class="note">Implied value is the model's own claim: a log-log comps curve fitted on this snapshot's token-bearing protocols, with its q80 conformal interval beside it. Launch p is the share of same-category, same-age peers whose record already carries a token. A verdict prices one small farmed wallet at the declared benchmark share; open any row for the whole calculation.</p>
+    <p class="note">Implied value is the model's own claim: a log-log comps curve with its q80 interval beside it. Launch p is the share of same-category, same-age peers whose record already carries a token. A verdict prices one small farmed wallet at the declared benchmark share; the robust verdict re-runs the same calculation with the value and the launch chance both at their printed lower bounds. Open any row for both calculations in full.</p>
   </section>
+  <div id="kpis" class="kpis"></div>
+  <div id="limits" class="limits"></div>
+  <div id="integrity" class="integrity"></div>
   <section id="model" class="model"></section>
   <section id="live" class="live"></section>
 </main>

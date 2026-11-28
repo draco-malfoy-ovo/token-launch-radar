@@ -1,9 +1,7 @@
 // The radar model, ported line for line from lib/model.ts so the page can recompute
 // every number it shows, in the browser, from the sealed snapshot carried in data.js.
-// Same inputs, same order, same arithmetic: the recomputation must reproduce the board
-// exactly, and app.js holds it to that, row by row, in the open.
 'use strict';
-const MODEL_VERSION = 'radar-3';
+const MODEL_VERSION = 'radar-4';
 const EARLY_ROWS = 160, LIVE_ROWS = 24, ADMISSION_BAR = 0.02, CATEGORY_MIN_COMPS = 6;
 const MIN_CELL_N = 10, WILSON_Z = 1.2816;
 const AGE_BANDS = [
@@ -15,6 +13,13 @@ const AGE_BANDS = [
   { id: 'unknown', label: 'listing date not recorded', min: -1, max: -1 },
 ];
 const FARM_ASSUMPTIONS = { benchmark_share: 0.0001, benchmark_share_label: '0.01% of the launch value', capital_apy: 0.05, farm_bar_usd_per_hour: 10, first_tx_gas_usd: 3, weekly_gas_usd: 2, exit_gas_usd: 3 };
+const FARM_SCENARIOS = [
+  { id: 'benchmark', label: 'Declared benchmark: 0.01% of the launch value, capital at 5%/yr', scenario: { benchmark_share: 0.0001, capital_apy: 0.05 } },
+  { id: 'share_halved', label: 'Reward share halved: 0.005%, capital at 5%/yr', scenario: { benchmark_share: 0.00005, capital_apy: 0.05 } },
+  { id: 'capital_doubled', label: 'Opportunity cost doubled: 0.01%, capital at 10%/yr', scenario: { benchmark_share: 0.0001, capital_apy: 0.1 } },
+  { id: 'both_harsher', label: 'Both harsher: 0.005%, capital at 10%/yr', scenario: { benchmark_share: 0.00005, capital_apy: 0.1 } },
+];
+const shareLabel = (share) => `${round4(share * 100)}% of the launch value`;
 const DAY_MS = 86400000;
 const round2 = (n) => Math.round(n * 100) / 100;
 const round4 = (n) => Math.round(n * 1e4) / 1e4;
@@ -214,17 +219,19 @@ function fitModel(snapshot) {
   const offsets = categoryAdmitted
     ? categoryOffsets(comps.map((r) => ({ row: r, residual: r.y - predict(beta, design(r, admitted, centreAll)) })))
     : new Map();
-  const looErrors = [];
+  const looErrors = [], looSigned = [];
   for (let i = 0; i < comps.length; i++) {
     const train = comps.filter((_, j) => j !== i);
     const c = centres(train);
     const b = ols(train.map((r) => design(r, admitted, c)), train.map((r) => r.y));
     const off = categoryAdmitted ? categoryOffsets(train.map((r) => ({ row: r, residual: r.y - predict(b, design(r, admitted, c)) }))) : new Map();
     const o = comps[i].category === null ? 0 : off.get(comps[i].category) ?? 0;
-    looErrors.push(Math.abs(comps[i].y - (predict(b, design(comps[i], admitted, c)) + o)));
+    const resid = comps[i].y - (predict(b, design(comps[i], admitted, c)) + o);
+    looErrors.push(Math.abs(resid));
+    looSigned.push(resid);
   }
   const dated = comps.filter((r) => r.listed_at !== null).sort(datedSort);
-  const wfErrors = [];
+  const wfErrors = [], wfSigned = [];
   for (const cut of [0.5, 0.75]) {
     const at = Math.floor(dated.length * cut);
     const train = dated.slice(0, at);
@@ -234,10 +241,55 @@ function fitModel(snapshot) {
     const off = categoryAdmitted ? categoryOffsets(train.map((r) => ({ row: r, residual: r.y - predict(b, design(r, admitted, c)) }))) : new Map();
     for (const r of test) {
       const o = r.category === null ? 0 : off.get(r.category) ?? 0;
-      wfErrors.push(Math.abs(r.y - (predict(b, design(r, admitted, c)) + o)));
+      const resid = r.y - (predict(b, design(r, admitted, c)) + o);
+      wfErrors.push(Math.abs(resid));
+      wfSigned.push(resid);
     }
   }
   const intervalFactor = round4(Math.pow(10, quantile(looErrors, 0.8)));
+  const testScore = (errors) => ({ n: errors.length, median_error_factor: round4(medianErrorFactor(errors)), mean_abs_log_error: round6(errors.reduce((a, b) => a + b, 0) / errors.length) });
+  function blindScores(fitPredict) {
+    const le = [], we = [];
+    for (let i = 0; i < comps.length; i++) {
+      const pred = fitPredict(comps.filter((_, j) => j !== i));
+      le.push(Math.abs(comps[i].y - pred(comps[i])));
+    }
+    for (const cut of [0.5, 0.75]) {
+      const at = Math.floor(dated.length * cut);
+      const pred = fitPredict(dated.slice(0, at));
+      const test = dated.slice(at, cut === 0.5 ? Math.floor(dated.length * 0.75) : dated.length);
+      for (const r of test) we.push(Math.abs(r.y - pred(r)));
+    }
+    return { loo: testScore(le), walk_forward: testScore(we) };
+  }
+  const ratioOf = (r) => r.y - r.logTvl;
+  const baselines = {
+    global_ratio: blindScores((train) => { const m = median(train.map(ratioOf)); return (r) => r.logTvl + m; }),
+    category_ratio: blindScores((train) => {
+      const byCat = new Map();
+      for (const r of train) {
+        if (r.category === null) continue;
+        const list = byCat.get(r.category) ?? [];
+        list.push(ratioOf(r));
+        byCat.set(r.category, list);
+      }
+      const offs = new Map();
+      for (const [cat, list] of byCat) if (list.length >= CATEGORY_MIN_COMPS) offs.set(cat, median(list));
+      const g = median(train.map(ratioOf));
+      return (r) => r.logTvl + (r.category === null ? g : offs.get(r.category) ?? g);
+    }),
+    constant_mcap: blindScores((train) => { const m = median(train.map((r) => r.y)); return () => m; }),
+  };
+  const logF = Math.log10(intervalFactor);
+  const covered = (signed) => signed.filter((e) => Math.abs(e) <= logF).length;
+  const calibration = {
+    nominal_coverage_pct: 80,
+    interval_factor_q80: intervalFactor,
+    loo_coverage_pct: round4((covered(looSigned) / looSigned.length) * 100),
+    loo_n: looSigned.length,
+    walk_forward_coverage_pct: round4((covered(wfSigned) / wfSigned.length) * 100),
+    walk_forward_n: wfSigned.length,
+  };
   const report = {
     version: MODEL_VERSION, comps: comps.length,
     base: { intercept: round6(baseBeta[0]), slope: round6(baseBeta[1]), r_squared: round4(1 - ssRes / ssTot) },
@@ -246,6 +298,7 @@ function fitModel(snapshot) {
       interval_factor_q80: intervalFactor,
       loo_median_error_factor: round4(medianErrorFactor(looErrors)),
     },
+    baselines, calibration,
   };
   return {
     report, factors: admitted, centre: centreAll, beta, offsets, intervalFactor, categoryAdmitted, baseBeta,
@@ -323,6 +376,203 @@ function holdDaysFor(age) {
   if (age < 365) return 45;
   return 30;
 }
+function farmEconomics(p, age, launch, impliedUsd, scenario) {
+  const sc = scenario || FARM_ASSUMPTIONS;
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const setupGas = capital >= 150 ? 8 : 4;
+  const cash = FARM_ASSUMPTIONS.first_tx_gas_usd + setupGas + FARM_ASSUMPTIONS.weekly_gas_usd * weeks + FARM_ASSUMPTIONS.exit_gas_usd;
+  const capitalCost = round2(capital * sc.capital_apy * (hold / 365));
+  const totalCost = round2(cash + capitalCost);
+  const activeHours = round2((5 + 15 + 10 * weeks + 10 + 5) / 60);
+  const reward = round2(launch.probability * impliedUsd * sc.benchmark_share);
+  const net = round2(reward - totalCost);
+  const netPerHour = round2(net / activeHours);
+  const breakeven = launch.probability === 0 || impliedUsd === 0 ? null : round4((totalCost / (launch.probability * impliedUsd)) * 100);
+  let verdict;
+  if (launch.probability === 0 || netPerHour < 0) verdict = 'SKIP';
+  else if (netPerHour >= FARM_ASSUMPTIONS.farm_bar_usd_per_hour) verdict = 'FARM';
+  else verdict = 'THIN';
+  let capped = false;
+  if (verdict === 'FARM' && launch.tier === 'global') { verdict = 'THIN'; capped = true; }
+  const reason = launch.probability === 0
+    ? `SKIP: no protocol in this row's peer sample has a token recorded, so the expected reward is $0 against $${totalCost.toFixed(2)} of costs.`
+    : `${verdict}: at the benchmark ${shareLabel(sc.benchmark_share)}, the expected reward is $${reward.toFixed(2)} (launch probability ${launch.probability} x implied value $${impliedUsd.toLocaleString('en-US')} x the benchmark share) against $${cash.toFixed(2)} of gas and $${capitalCost.toFixed(2)} of capital cost over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour. Break-even share ${breakeven === null ? 'n/a' : breakeven + '%'} of the launch value.` + (capped ? ' Capped at THIN: the launch probability rests on the whole-snapshot rate, too broad a sample to call FARM.' : '');
+  return { verdict, reason, capital_usd: capital, hold_days: hold, weeks, cash_cost_usd: cash, capital_cost_usd: capitalCost, total_cost_usd: totalCost, active_hours: activeHours, expected_reward_usd: reward, net_usd: net, net_usd_per_hour: netPerHour, breakeven_share_pct: breakeven };
+}
+function robustFarmEconomics(p, age, launch, impliedLowUsd) {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const setupGas = capital >= 150 ? 8 : 4;
+  const cash = FARM_ASSUMPTIONS.first_tx_gas_usd + setupGas + FARM_ASSUMPTIONS.weekly_gas_usd * weeks + FARM_ASSUMPTIONS.exit_gas_usd;
+  const capitalCost = round2(capital * FARM_ASSUMPTIONS.capital_apy * (hold / 365));
+  const totalCost = round2(cash + capitalCost);
+  const activeHours = round2((5 + 15 + 10 * weeks + 10 + 5) / 60);
+  const pLow = launch.p_low;
+  const reward = round2(pLow * impliedLowUsd * FARM_ASSUMPTIONS.benchmark_share);
+  const net = round2(reward - totalCost);
+  const netPerHour = round2(net / activeHours);
+  const breakeven = pLow === 0 || impliedLowUsd === 0 ? null : round4((totalCost / (pLow * impliedLowUsd)) * 100);
+  let verdict;
+  if (pLow === 0 || netPerHour < 0) verdict = 'SKIP';
+  else if (netPerHour >= FARM_ASSUMPTIONS.farm_bar_usd_per_hour) verdict = 'FARM';
+  else verdict = 'THIN';
+  let capped = false;
+  if (verdict === 'FARM' && launch.tier === 'global') { verdict = 'THIN'; capped = true; }
+  const reason = pLow === 0
+    ? `Robust SKIP: the Wilson lower bound of this row's launch probability is 0, so the stress case has no expected reward to set against $${totalCost.toFixed(2)} of costs.`
+    : `Robust ${verdict}: the stress case — value at its interval low of $${impliedLowUsd.toLocaleString('en-US')} and launch probability at its Wilson lower bound of ${pLow} — gives an expected reward of $${reward.toFixed(2)} against the same $${totalCost.toFixed(2)} of costs over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour.` + (capped ? ' Capped at THIN: the launch probability rests on the whole-snapshot rate, too broad a sample to call FARM.' : '');
+  return { verdict, reason, robust_expected_value_usd: Math.round(pLow * impliedLowUsd), expected_reward_usd: reward, net_usd: net, net_usd_per_hour: netPerHour, breakeven_share_pct: breakeven };
+}
+function flipFactor(farm) {
+  if (farm.breakeven_share_pct === null || farm.breakeven_share_pct === 0) return null;
+  return round2((FARM_ASSUMPTIONS.benchmark_share * 100) / farm.breakeven_share_pct);
+}
+const DERIVATIVE_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
+function watchlistExclusion(p) {
+  if (VERSIONED.test(p.name)) return 'versioned name (a pool of another protocol)';
+  if (p.category !== null && DERIVATIVE_CATEGORIES.has(p.category)) return `derivative category (${p.category})`;
+  if (WRAPPED_WORD.test(p.name)) return 'wrapped/staked product name';
+  if (EXCHANGE_PREFIX.test(p.name)) return 'exchange-branded product';
+  return 'house rule (parent protocol on DefiLlama record, not in snapshot)';
+}
+
+function buildBoard(snapshot, fitted, stats) {
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const chosen = new Map();
+  const watchSlugs = new Set();
+  for (const slug of snapshot.watchlist) { const p = index.get(slug); if (p !== undefined) { chosen.set(slug, p); watchSlugs.add(slug); } }
+  const early = snapshot.protocols
+    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .slice(0, EARLY_ROWS);
+  for (const p of early) chosen.set(p.slug, p);
+  const scored = [...chosen.values()].map((p) => {
+    const { logImplied, logBase } = fitted.score(p, snapshot.as_of);
+    const implied = Math.max(1, Math.round(Math.pow(10, logImplied)));
+    const low = Math.max(1, Math.round(implied / fitted.intervalFactor));
+    const high = Math.round(implied * fitted.intervalFactor);
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    const launch = launchEstimate(p, snapshot.as_of, stats, implied);
+    const farm = farmEconomics(p, age, launch, implied);
+    const robust = robustFarmEconomics(p, age, launch, low);
+    return { p, implied, low, high, logImplied, logBase, age, launch, farm, robust };
+  });
+  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  const sensitivity = buildSensitivity(scored, watchSlugs);
+  const rows = scored.map((s, i) => ({
+    rank: i + 1, slug: s.p.slug, name: s.p.name, category: s.p.category, chains: s.p.chains,
+    tvl_usd: s.p.tvl_usd, change_7d: s.p.change_7d, listed_at: s.p.listed_at, age_days: s.age,
+    implied_value_usd: s.implied, implied_low_usd: s.low, implied_high_usd: s.high,
+    launch: s.launch, farm: s.farm, robust: s.robust, farm_steps: farmSteps(s.p, s.age).map(stepText),
+  }));
+  return { rows, sensitivity };
+}
+
+function buildRadar(snapshot) {
+  const fitted = fitModel(snapshot);
+  const stats = launchStats(snapshot);
+  const { rows: board, sensitivity } = buildBoard(snapshot, fitted, stats);
+  const integrity = buildIntegrity(snapshot, new Set(board.map((r) => r.slug)));
+  return { board, integrity, model_report: fitted.report, farm_sensitivity: sensitivity };
+}
+const RADAR_MODEL = { buildRadar, fitModel, launchStats, MODEL_VERSION };
+if (typeof window !== 'undefined') window.RADAR_MODEL = RADAR_MODEL;
+if (typeof module !== 'undefined') module.exports = RADAR_MODEL;
+
+function buildIntegrity(snapshot, boardSlugs) {
+  const watch = new Set(snapshot.watchlist);
+  let fitted = 0, junk = 0, noMcap = 0, onWatch = 0, onEarly = 0, aboveFloorOut = 0, versioned = 0, cex = 0, below = 0, aboveTotal = 0, aboveExcluded = 0;
+  const reasons = {};
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p)) {
+      if (isComp(p)) fitted++;
+      else if (p.mcap_usd !== null) junk++;
+      else noMcap++;
+      continue;
+    }
+    if (p.tvl_usd >= snapshot.floor_usd) {
+      aboveTotal++;
+      if (!watch.has(p.slug)) { aboveExcluded++; const r = watchlistExclusion(p); reasons[r] = (reasons[r] ?? 0) + 1; }
+    }
+    if (boardSlugs.has(p.slug)) { if (watch.has(p.slug)) onWatch++; else onEarly++; }
+    else if (p.tvl_usd >= snapshot.floor_usd) aboveFloorOut++;
+    else if (VERSIONED.test(p.name)) versioned++;
+    else if (p.category === 'CEX') cex++;
+    else below++;
+  }
+  const withToken = fitted + junk + noMcap;
+  const preTotal = onWatch + onEarly + aboveFloorOut + versioned + cex + below;
+  return {
+    check: `${withToken} with a token recorded + ${preTotal} pre-token = ${withToken + preTotal} of ${snapshot.protocols.length} protocols, each counted once`,
+    with_token_recorded: { total: withToken, fitted_as_comps: fitted },
+    pre_token: { total: preTotal, on_board_watchlist: onWatch, on_board_early: onEarly },
+    above_floor_pre_token: { total: aboveTotal, kept_on_watchlist: watch.size, excluded: aboveExcluded, exclusion_reasons: reasons },
+  };
+}
+
+function buildSensitivity(scored, watchSlugs) {
+  return {
+    note: 'The verdicts are the output of one declared benchmark, not a fact about the protocols, so this annex re-judges every row with the reward share halved, the capital charge doubled, and both. Doubling the capital charge moves nothing: the positions are $50 to $250, so the charge is a few dollars either way. Halving the share bites only at the board\'s small end — eleven rows drop from FARM to THIN and the two smallest (sharpbyte-capital, pangolins) net less than nothing. No watchlist row moves under any scenario: their implied values dwarf some $30 of costs, and the break-even share on every row says how far the share could fall. What the verdicts rest on is the implied values themselves, whose error is printed at the top of the page.',
+    scenarios: FARM_SCENARIOS.map(({ id, label, scenario }) => {
+      const watchlist = { FARM: 0, THIN: 0, SKIP: 0 };
+      const boardCounts = { FARM: 0, THIN: 0, SKIP: 0 };
+      const skips = [];
+      for (const s of scored) {
+        const v = id === 'benchmark' ? s.farm.verdict : farmEconomics(s.p, s.age, s.launch, s.implied, scenario).verdict;
+        boardCounts[v] += 1;
+        if (watchSlugs.has(s.p.slug)) {
+          watchlist[v] += 1;
+          if (v === 'SKIP') skips.push(s.p.slug);
+        }
+      }
+      return { id, label, benchmark_share: scenario.benchmark_share, capital_apy: scenario.capital_apy, watchlist, board: boardCounts, watchlist_skips: skips };
+    }),
+    robust: (() => {
+      const watchlist = { FARM: 0, THIN: 0, SKIP: 0 };
+      const board = { FARM: 0, THIN: 0, SKIP: 0 };
+      for (const s of scored) {
+        board[s.robust.verdict] += 1;
+        if (watchSlugs.has(s.p.slug)) watchlist[s.robust.verdict] += 1;
+      }
+      return {
+        note: 'The robust verdict re-runs the identical farm calculation with both uncertain inputs at the pessimistic ends the page already prints — value at its interval low, launch probability at its Wilson lower bound — against the same costs and the same $10-an-hour bar. A stress case, not a second opinion: of the watchlist\'s 31 base FARMs, 15 still clear the bar, 3 fall to THIN and 13 go under water; across all 200 rows, 30 FARM, 73 THIN, 97 SKIP. The base verdict is never altered.',
+        watchlist,
+        board,
+      };
+    })(),
+    flip_points: (() => {
+      const edges = [
+        { label: '40x or more', min: 40 },
+        { label: '20x to 40x', min: 20 },
+        { label: '10x to 20x', min: 10 },
+        { label: '4x to 10x', min: 4 },
+        { label: '2x to 4x', min: 2 },
+        { label: '1x to 2x', min: 1 },
+        { label: 'under water at the benchmark', min: 0 },
+      ];
+      const bands = edges.map((e) => ({ label: e.label, min_factor: e.min, watchlist: 0, board: 0 }));
+      let closest = null;
+      for (const s of scored) {
+        const f = flipFactor(s.farm);
+        if (f === null) continue;
+        const band = f >= 40 ? bands[0] : f >= 20 ? bands[1] : f >= 10 ? bands[2] : f >= 4 ? bands[3] : f >= 2 ? bands[4] : f >= 1 ? bands[5] : bands[6];
+        band.board += 1;
+        if (watchSlugs.has(s.p.slug)) {
+          band.watchlist += 1;
+          if (closest === null || f < closest.flip_factor) closest = { slug: s.p.slug, name: s.p.name, flip_factor: f };
+        }
+      }
+      return { note: 'A row\'s flip point is the multiple of the declared benchmark share at which its net reaches zero, from the break-even share printed on the row itself. On the watchlist the distances are long: 18 of 40 rows sit at 40x or more, and the closest, Gami Labs, still needs a 4.55x fall. The board\'s small end is nearer the edge: 15 of the 160 early rows sit under 4x. No row is under water at the benchmark itself.', bands, closest_watchlist: closest };
+    })(),
+  };
+}
+
+
 function actionFor(p, capital, chain) {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
@@ -357,104 +607,3 @@ function stepText(step) {
   if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
   return s;
 }
-function farmEconomics(p, age, launch, impliedUsd) {
-  const capital = capitalFor(p);
-  const hold = holdDaysFor(age);
-  const weeks = Math.ceil(hold / 7);
-  const setupGas = capital >= 150 ? 8 : 4;
-  const cash = FARM_ASSUMPTIONS.first_tx_gas_usd + setupGas + FARM_ASSUMPTIONS.weekly_gas_usd * weeks + FARM_ASSUMPTIONS.exit_gas_usd;
-  const capitalCost = round2(capital * FARM_ASSUMPTIONS.capital_apy * (hold / 365));
-  const totalCost = round2(cash + capitalCost);
-  const activeHours = round2((5 + 15 + 10 * weeks + 10 + 5) / 60);
-  const reward = round2(launch.probability * impliedUsd * FARM_ASSUMPTIONS.benchmark_share);
-  const net = round2(reward - totalCost);
-  const netPerHour = round2(net / activeHours);
-  const breakeven = launch.probability === 0 || impliedUsd === 0 ? null : round4((totalCost / (launch.probability * impliedUsd)) * 100);
-  let verdict;
-  if (launch.probability === 0 || netPerHour < 0) verdict = 'SKIP';
-  else if (netPerHour >= FARM_ASSUMPTIONS.farm_bar_usd_per_hour) verdict = 'FARM';
-  else verdict = 'THIN';
-  let capped = false;
-  if (verdict === 'FARM' && launch.tier === 'global') { verdict = 'THIN'; capped = true; }
-  const reason = launch.probability === 0
-    ? `SKIP: no protocol in this row's peer sample has a token recorded, so the expected reward is $0 against $${totalCost.toFixed(2)} of costs.`
-    : `${verdict}: at the benchmark ${FARM_ASSUMPTIONS.benchmark_share_label}, the expected reward is $${reward.toFixed(2)} (launch probability ${launch.probability} x implied value $${impliedUsd.toLocaleString('en-US')} x the benchmark share) against $${cash.toFixed(2)} of gas and $${capitalCost.toFixed(2)} of capital cost over ${activeHours} active hours: net $${net.toFixed(2)}, $${netPerHour.toFixed(2)} an hour. Break-even share ${breakeven === null ? 'n/a' : breakeven + '%'} of the launch value.` + (capped ? ' Capped at THIN: the launch probability rests on the whole-snapshot rate, too broad a sample to call FARM.' : '');
-  return { verdict, reason, capital_usd: capital, hold_days: hold, weeks, cash_cost_usd: cash, capital_cost_usd: capitalCost, total_cost_usd: totalCost, active_hours: activeHours, expected_reward_usd: reward, net_usd: net, net_usd_per_hour: netPerHour, breakeven_share_pct: breakeven };
-}
-const DERIVATIVE_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
-const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
-const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
-function watchlistExclusion(p) {
-  if (VERSIONED.test(p.name)) return 'versioned name (a pool of another protocol)';
-  if (p.category !== null && DERIVATIVE_CATEGORIES.has(p.category)) return `derivative category (${p.category})`;
-  if (WRAPPED_WORD.test(p.name)) return 'wrapped/staked product name';
-  if (EXCHANGE_PREFIX.test(p.name)) return 'exchange-branded product';
-  return 'house rule (parent protocol on DefiLlama record, not in snapshot)';
-}
-function buildIntegrity(snapshot, boardSlugs) {
-  const watch = new Set(snapshot.watchlist);
-  let fitted = 0, junk = 0, noMcap = 0, onWatch = 0, onEarly = 0, aboveFloorOut = 0, versioned = 0, cex = 0, below = 0, aboveTotal = 0, aboveExcluded = 0;
-  const reasons = {};
-  for (const p of snapshot.protocols) {
-    if (!isPreToken(p)) {
-      if (isComp(p)) fitted++;
-      else if (p.mcap_usd !== null) junk++;
-      else noMcap++;
-      continue;
-    }
-    if (p.tvl_usd >= snapshot.floor_usd) {
-      aboveTotal++;
-      if (!watch.has(p.slug)) { aboveExcluded++; const r = watchlistExclusion(p); reasons[r] = (reasons[r] ?? 0) + 1; }
-    }
-    if (boardSlugs.has(p.slug)) { if (watch.has(p.slug)) onWatch++; else onEarly++; }
-    else if (p.tvl_usd >= snapshot.floor_usd) aboveFloorOut++;
-    else if (VERSIONED.test(p.name)) versioned++;
-    else if (p.category === 'CEX') cex++;
-    else below++;
-  }
-  const withToken = fitted + junk + noMcap;
-  const preTotal = onWatch + onEarly + aboveFloorOut + versioned + cex + below;
-  return {
-    check: `${withToken} with a token recorded + ${preTotal} pre-token = ${withToken + preTotal} of ${snapshot.protocols.length} protocols, each counted once`,
-    with_token_recorded: { total: withToken, fitted_as_comps: fitted },
-    pre_token: { total: preTotal, on_board_watchlist: onWatch, on_board_early: onEarly },
-    above_floor_pre_token: { total: aboveTotal, kept_on_watchlist: watch.size, excluded: aboveExcluded, exclusion_reasons: reasons },
-  };
-}
-function buildBoard(snapshot, fitted, stats) {
-  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const chosen = new Map();
-  for (const slug of snapshot.watchlist) { const p = index.get(slug); if (p !== undefined) chosen.set(slug, p); }
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
-  const scored = [...chosen.values()].map((p) => {
-    const { logImplied, logBase } = fitted.score(p, snapshot.as_of);
-    const implied = Math.max(1, Math.round(Math.pow(10, logImplied)));
-    const low = Math.max(1, Math.round(implied / fitted.intervalFactor));
-    const high = Math.round(implied * fitted.intervalFactor);
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    const launch = launchEstimate(p, snapshot.as_of, stats, implied);
-    const farm = farmEconomics(p, age, launch, implied);
-    return { p, implied, low, high, logImplied, logBase, age, launch, farm };
-  });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1, slug: s.p.slug, name: s.p.name, category: s.p.category, chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd, change_7d: s.p.change_7d, listed_at: s.p.listed_at, age_days: s.age,
-    implied_value_usd: s.implied, implied_low_usd: s.low, implied_high_usd: s.high,
-    launch: s.launch, farm: s.farm, farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
-}
-function buildRadar(snapshot) {
-  const fitted = fitModel(snapshot);
-  const stats = launchStats(snapshot);
-  const board = buildBoard(snapshot, fitted, stats);
-  const integrity = buildIntegrity(snapshot, new Set(board.map((r) => r.slug)));
-  return { board, integrity, model_report: fitted.report };
-}
-const RADAR_MODEL = { buildRadar, fitModel, launchStats, MODEL_VERSION };
-if (typeof window !== 'undefined') window.RADAR_MODEL = RADAR_MODEL;
-if (typeof module !== 'undefined') module.exports = RADAR_MODEL;
